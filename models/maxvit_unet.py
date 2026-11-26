@@ -95,6 +95,7 @@ class MaxViTSmallUNet(nn.Module):
         if pad_h > 0 or pad_w > 0:
             x = F.pad(x, (0, pad_w, 0, pad_h), mode='reflect')
             
+        padded_size = x.shape[-2:]  # x is reused by the decoder below
         f1, f2, f3, f4 = self.encoder(x)
 
         x = self.bridge(f4)
@@ -106,7 +107,9 @@ class MaxViTSmallUNet(nn.Module):
         
         # To match exact requested input dims, interpolate if the padded/downsampled dims strictly mismatched sizes
         # In a standard unet architecture we want it to output identically sized spatial outputs as standard unet.
-        if logits.shape[-2:] != (orig_h, orig_w):
-            logits = F.interpolate(logits, size=(orig_h, orig_w), mode="bilinear", align_corners=False)
+        # Upsample to the padded input size, then crop away the padding. Resizing the
+        # padded output straight to (orig_h, orig_w) would shift every prediction.
+        if logits.shape[-2:] != padded_size:
+            logits = F.interpolate(logits, size=padded_size, mode="bilinear", align_corners=False)
             
-        return logits
+        return logits[..., :orig_h, :orig_w]

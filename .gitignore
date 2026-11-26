@@ -154,8 +154,7 @@ config/config.yaml
 # ignore mask refiner
 mask_refiner/
 
-dinov3/
-
-.dinov3/
+dinov3/*
+!dinov3/thesis_notebooks/
 
 .kilo
