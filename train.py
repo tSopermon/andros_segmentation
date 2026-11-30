@@ -7,7 +7,7 @@ Usage:
     python train.py --config config/config.yaml
 
 Outputs:
-    - Model checkpoints in checkpoints/
+    - Model checkpoints in CHECKPOINT_DIR (default checkpoints/)
     - Training history in outputs/training_history.npy
 """
 import os
@@ -21,8 +21,11 @@ from utils.dataset import SegmentationDataset, count_pixels, get_pixel_counts_ca
 from utils.transforms import get_train_transform, get_val_transform, get_strong_self_training_transform
 from models.model_zoo import get_models
 from training.metrics import SegmentationMetrics
-from training.train_utils import train_epoch, validate, apply_transfer_learning, freeze_encoder_if_requested, enable_gradient_checkpointing
+from training.train_utils import (train_epoch, validate, apply_transfer_learning, freeze_encoder_if_requested,
+                                  enable_gradient_checkpointing, resolve_teacher_checkpoint,
+                                  check_teacher_not_overwritten, load_teacher)
 from training.losses import DiceLoss, DiceBCELoss, FocalLoss, DiceFocalLoss
+from training.class_weights import compute_class_weights
 from torch.utils.data import DataLoader
 import segmentation_models_pytorch as smp
 from sklearn.model_selection import train_test_split
@@ -80,6 +83,10 @@ if ENCODER_WEIGHTS in ('', 'None'):
 TRANSFER_LEARNING = str(os.environ.get('TRANSFER_LEARNING', config.get('TRANSFER_LEARNING', False))).lower() in ('1', 'true', 'yes')
 PRETRAINED_CHECKPOINT_DIR = os.environ.get('PRETRAINED_CHECKPOINT_DIR', config.get('PRETRAINED_CHECKPOINT_DIR', 'checkpoints/'))
 FREEZE_ENCODER = str(os.environ.get('FREEZE_ENCODER', config.get('FREEZE_ENCODER', False))).lower() in ('1', 'true', 'yes')
+# Where this run writes its checkpoints
+CHECKPOINT_DIR = os.environ.get('CHECKPOINT_DIR', config.get('CHECKPOINT_DIR', 'checkpoints/'))
+# Optional explicit Teacher file; also initializes the Student when TRANSFER_LEARNING is on
+TEACHER_CHECKPOINT = os.environ.get('TEACHER_CHECKPOINT', config.get('TEACHER_CHECKPOINT', None))
 
 # Self-Training config
 SELF_TRAINING = str(os.environ.get('SELF_TRAINING', config.get('SELF_TRAINING', False))).lower() in ('1', 'true', 'yes')
@@ -92,21 +99,6 @@ if str(CLASS_WEIGHT_CLIP).lower() in ('none', 'null', ''):
 elif CLASS_WEIGHT_CLIP is not None:
     CLASS_WEIGHT_CLIP = float(CLASS_WEIGHT_CLIP)
 CLASS_WEIGHT_MODE = config.get('CLASS_WEIGHT_MODE', 'inverse')
-
-def compute_class_weights(train_counts, mode='inverse', clip=None):
-    counts = np.maximum(train_counts.astype(np.float64), 1.0)
-    if mode == 'median':
-        w = np.median(counts) / counts
-    elif mode == 'sqrt':
-        w = 1.0 / np.sqrt(counts)
-    elif mode == 'log':
-        w = 1.0 / np.log1p(counts)
-    else: # inverse
-        w = 1.0 / counts
-    w = w / w.mean()
-    if clip is not None:
-        w = np.clip(w, a_min=None, a_max=clip)
-    return w
 
 # Device
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -159,6 +151,20 @@ if TRANSFER_LEARNING:
     logger.info("Transfer Learning ENABLED. Checkpoints dir: %s. Freeze Encoder: %s", PRETRAINED_CHECKPOINT_DIR, FREEZE_ENCODER)
 if SELF_TRAINING:
     logger.info("Self-Training ENABLED. Threshold: %.2f. Ignored Index: %d", PSEUDO_LABEL_THRESHOLD, IGNORE_INDEX)
+
+os.makedirs(CHECKPOINT_DIR, exist_ok=True)
+
+def checkpoint_path(model_name, fold_idx=None):
+    fold = '' if fold_idx is None else f'_fold{fold_idx}'
+    return os.path.join(CHECKPOINT_DIR, f"{model_name}{fold}_best.pth")
+
+def build_teacher(model_name, fold_idx=None):
+    suffix = config.get('PRETRAINED_WEIGHT_SUFFIX', '_best.pth')
+    path = resolve_teacher_checkpoint(model_name, TEACHER_CHECKPOINT, PRETRAINED_CHECKPOINT_DIR, suffix, fold_idx)
+    saves = [checkpoint_path(model_name)] + [checkpoint_path(model_name, i) for i in range(1, K_FOLDS + 1) if K_FOLDS > 1]
+    check_teacher_not_overwritten(path, saves)
+    teacher = get_models(NUM_CLASSES, backbone=BACKBONE, encoder_weights=None, specific_model=model_name)[model_name]
+    return load_teacher(teacher, path, device)
 
 # Pre-split configurations
 PRE_SPLIT_DATASET = config.get('PRE_SPLIT_DATASET', False)
@@ -350,6 +356,8 @@ for model_name in MODEL_NAMES:
         if TRANSFER_LEARNING:
             pretrained_suffix = config.get('PRETRAINED_WEIGHT_SUFFIX', '_best.pth')
             ckpt_path = os.path.join(PRETRAINED_CHECKPOINT_DIR, f"{model_name}{pretrained_suffix}")
+            if SELF_TRAINING and TEACHER_CHECKPOINT:
+                ckpt_path = TEACHER_CHECKPOINT
             apply_transfer_learning(model, ckpt_path, device)
             freeze_encoder_if_requested(model, FREEZE_ENCODER)
 
@@ -384,19 +392,7 @@ for model_name in MODEL_NAMES:
         initial_lr = LEARNING_RATE
         train_loader, val_loader = make_loaders(train_images_split, train_masks_split, val_images, val_masks)
         
-        teacher_model = None
-        if SELF_TRAINING:
-            teacher_model = get_models(NUM_CLASSES, backbone=BACKBONE, encoder_weights=None, specific_model=model_name)[model_name].to(device)
-            pretrained_suffix = config.get('PRETRAINED_WEIGHT_SUFFIX', '_best.pth')
-            teacher_ckpt = os.path.join(PRETRAINED_CHECKPOINT_DIR, f"{model_name}{pretrained_suffix}")
-            if os.path.exists(teacher_ckpt):
-                apply_transfer_learning(teacher_model, teacher_ckpt, device)
-                logger.info("Loaded teacher model from %s", teacher_ckpt)
-            else:
-                logger.warning("Self-training enabled but teacher checkpoint not found: %s", teacher_ckpt)
-            teacher_model.eval()
-            for param in teacher_model.parameters():
-                param.requires_grad = False
+        teacher_model = build_teacher(model_name) if SELF_TRAINING else None
 
         for epoch in range(MAX_EPOCHS):
             # Check if user requested graceful stop
@@ -434,7 +430,7 @@ for model_name in MODEL_NAMES:
             if val_metrics_dict['iou_mean'] > best_val_iou + MIN_DELTA:
                 best_val_iou = val_metrics_dict['iou_mean']
                 patience_counter = 0
-                torch.save(model.state_dict(), f"checkpoints/{model_name}_best.pth")
+                torch.save(model.state_dict(), checkpoint_path(model_name))
             else:
                 patience_counter += 1
                 if (epoch + 1) >= MIN_EPOCHS and patience_counter >= effective_patience:
@@ -510,25 +506,7 @@ for model_name in MODEL_NAMES:
             initial_lr = LEARNING_RATE
             train_loader, val_loader = make_loaders(train_imgs_fold, train_msks_fold, val_imgs_fold, val_msks_fold)
             
-            teacher_model = None
-            if SELF_TRAINING:
-                teacher_model = get_models(NUM_CLASSES, backbone=BACKBONE, encoder_weights=None, specific_model=model_name)[model_name].to(device)
-                pretrained_suffix = config.get('PRETRAINED_WEIGHT_SUFFIX', '_best.pth')
-                if pretrained_suffix == '_best.pth':
-                    t_ckpt = os.path.join(PRETRAINED_CHECKPOINT_DIR, f"{model_name}_fold{fold_idx}{pretrained_suffix}")
-                    if not os.path.exists(t_ckpt):
-                        t_ckpt = os.path.join(PRETRAINED_CHECKPOINT_DIR, f"{model_name}{pretrained_suffix}")
-                else:
-                    t_ckpt = os.path.join(PRETRAINED_CHECKPOINT_DIR, f"{model_name}{pretrained_suffix}")
-                    
-                if os.path.exists(t_ckpt):
-                    apply_transfer_learning(teacher_model, t_ckpt, device)
-                    logger.info("Loaded teacher model from %s", t_ckpt)
-                else:
-                    logger.warning("Self-training enabled but teacher checkpoint not found: %s", t_ckpt)
-                teacher_model.eval()
-                for param in teacher_model.parameters():
-                    param.requires_grad = False
+            teacher_model = build_teacher(model_name, fold_idx) if SELF_TRAINING else None
 
             for epoch in range(MAX_EPOCHS):
                 # Check if user requested graceful stop
@@ -566,7 +544,7 @@ for model_name in MODEL_NAMES:
                 if val_metrics_dict['iou_mean'] > best_val_iou + MIN_DELTA:
                     best_val_iou = val_metrics_dict['iou_mean']
                     patience_counter = 0
-                    torch.save(model.state_dict(), f"checkpoints/{model_name}_fold{fold_idx}_best.pth")
+                    torch.save(model.state_dict(), checkpoint_path(model_name, fold_idx))
                 else:
                     patience_counter += 1
                     if (epoch + 1) >= MIN_EPOCHS and patience_counter >= effective_patience:
@@ -587,7 +565,7 @@ for model_name in MODEL_NAMES:
             test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, num_workers=NUM_WORKERS, pin_memory=True)
             ensemble_models = []
             for fold_i in range(1, K_FOLDS+1):
-                ckpt = f'checkpoints/{model_name}_fold{fold_i}_best.pth'
+                ckpt = checkpoint_path(model_name, fold_i)
                 if not os.path.exists(ckpt):
                     logger.warning('Missing checkpoint for fold %d: %s', fold_i, ckpt)
                     continue
@@ -641,7 +619,7 @@ for model_name in MODEL_NAMES:
 
         # instantiate and (optionally) load best-fold weights
         model = get_models(NUM_CLASSES, backbone=BACKBONE, encoder_weights=ENCODER_WEIGHTS, specific_model=model_name)[model_name].to(device)
-        best_fold_ckpt = f'checkpoints/{model_name}_fold{best_fold_idx}_best.pth'
+        best_fold_ckpt = checkpoint_path(model_name, best_fold_idx)
         if os.path.exists(best_fold_ckpt):
             try:
                 state = torch.load(best_fold_ckpt, map_location=device)
@@ -681,19 +659,8 @@ for model_name in MODEL_NAMES:
         patience_counter = 0
         initial_lr = LEARNING_RATE
         
-        teacher_model = None
-        if SELF_TRAINING:
-            teacher_model = get_models(NUM_CLASSES, backbone=BACKBONE, encoder_weights=None, specific_model=model_name)[model_name].to(device)
-            teacher_ckpt = f'checkpoints/{model_name}_best.pth'
-            if os.path.exists(teacher_ckpt):
-                apply_transfer_learning(teacher_model, teacher_ckpt, device)
-                logger.info("Loaded teacher model from %s", teacher_ckpt)
-            else:
-                logger.warning("Self-training enabled but teacher checkpoint not found: %s", teacher_ckpt)
-            teacher_model.eval()
-            for param in teacher_model.parameters():
-                param.requires_grad = False
-
+        teacher_model = build_teacher(model_name) if SELF_TRAINING else None
+        
         # full training loader (no held-out validation)
         if SELF_TRAINING and UNLABELED_IMG_PATH:
             unlabeled_image_files = sorted([f for f in os.listdir(UNLABELED_IMG_PATH) if f.lower().endswith(image_extensions)])
@@ -737,7 +704,7 @@ for model_name in MODEL_NAMES:
             if train_loss < best_train_loss - MIN_DELTA:
                 best_train_loss = train_loss
                 patience_counter = 0
-                torch.save(model.state_dict(), f"checkpoints/{model_name}_best.pth")
+                torch.save(model.state_dict(), checkpoint_path(model_name))
             else:
                 patience_counter += 1
                 effective_patience = int(PATIENCE * LR_PATIENCE_SCALE) if current_lr <= initial_lr * LR_PATIENCE_THRESHOLD else PATIENCE
@@ -746,9 +713,9 @@ for model_name in MODEL_NAMES:
                     break
 
         # Ensure a final checkpoint exists if none was saved
-        if not os.path.exists(f"checkpoints/{model_name}_best.pth"):
-            torch.save(model.state_dict(), f"checkpoints/{model_name}_best.pth")
-        logger.info('✓ %s full-data retrain complete. Best checkpoint preserved at %s', model_name, f'checkpoints/{model_name}_best.pth')
+        if not os.path.exists(checkpoint_path(model_name)):
+            torch.save(model.state_dict(), checkpoint_path(model_name))
+        logger.info('✓ %s full-data retrain complete. Best checkpoint preserved at %s', model_name, checkpoint_path(model_name))
         model.cpu()
         del model, optimizer, scheduler, criterion, train_metrics
         torch.cuda.empty_cache()

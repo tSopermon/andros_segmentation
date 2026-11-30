@@ -193,6 +193,40 @@ def apply_transfer_learning(model, checkpoint_path, device):
     except Exception as e:
         logger.error(f"Failed to load checkpoint '{checkpoint_path}': {e}")
 
+def resolve_teacher_checkpoint(model_name, teacher_checkpoint, pretrained_dir, suffix='_best.pth', fold_idx=None):
+    """Return the Teacher checkpoint path.
+
+    An explicit TEACHER_CHECKPOINT wins. Otherwise the file is looked up in
+    PRETRAINED_CHECKPOINT_DIR, preferring a per-fold checkpoint when one exists.
+    """
+    if teacher_checkpoint:
+        return str(teacher_checkpoint)
+    if fold_idx is not None and suffix == '_best.pth':
+        fold_path = os.path.join(pretrained_dir, f"{model_name}_fold{fold_idx}{suffix}")
+        if os.path.exists(fold_path):
+            return fold_path
+    return os.path.join(pretrained_dir, f"{model_name}{suffix}")
+
+def check_teacher_not_overwritten(teacher_path, save_paths):
+    """Fail before training if any checkpoint to be written is the Teacher file itself."""
+    teacher = os.path.realpath(teacher_path)
+    for save_path in save_paths:
+        if os.path.realpath(save_path) == teacher:
+            raise ValueError(
+                f"Self-training would overwrite the Teacher checkpoint {teacher_path}. "
+                "Set CHECKPOINT_DIR to a different folder or point TEACHER_CHECKPOINT elsewhere.")
+
+def load_teacher(model, checkpoint_path, device):
+    """Load every Teacher weight (strictly), then freeze the model in eval mode."""
+    if not os.path.exists(checkpoint_path):
+        raise FileNotFoundError(f"Self-training enabled but Teacher checkpoint not found: {checkpoint_path}")
+    model.load_state_dict(torch.load(checkpoint_path, map_location=device, weights_only=True))
+    model.to(device).eval()
+    for param in model.parameters():
+        param.requires_grad = False
+    logger.info("Loaded teacher model from %s", checkpoint_path)
+    return model
+
 def freeze_encoder_if_requested(model, freeze: bool):
     if not freeze:
         return

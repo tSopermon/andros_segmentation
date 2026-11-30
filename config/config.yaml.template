@@ -100,6 +100,8 @@ TRANSFER_LEARNING: false
 # Directory where pretrained checkpoints are located. Checkpoints should be named <model_name>_best.pth
 PRETRAINED_CHECKPOINT_DIR: "checkpoints/"
 # Custom suffix for transfer learning (e.g., '_pretrained.pth' for MAE weights, defaults to '_best.pth')
+CHECKPOINT_DIR: "checkpoints/" # Where this run saves its checkpoints
+# TEACHER_CHECKPOINT: "path/to/teacher.pth" # Self-training: explicit Teacher file. Must differ from the save path.
 PRETRAINED_WEIGHT_SUFFIX: "_best.pth"
 # When true, freeze the encoder (downsampling path) weights during training.
 FREEZE_ENCODER: false

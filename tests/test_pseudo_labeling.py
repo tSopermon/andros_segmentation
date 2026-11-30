@@ -5,7 +5,7 @@ import pytest
 from pathlib import Path
 import os
 from utils.dataset import DualStreamDataset
-from training.train_utils import train_epoch
+from training.train_utils import train_epoch, resolve_teacher_checkpoint, check_teacher_not_overwritten, load_teacher
 from training.metrics import SegmentationMetrics
 
 def create_dummy_image(path, shape=(32, 32, 3)):
@@ -115,3 +115,33 @@ def test_pseudo_label_masking_integrity():
         if torch.any(max_probs < teacher_threshold):
             pseudo_labels[max_probs < teacher_threshold] = -1
             assert -1 in pseudo_labels
+
+def test_resolve_teacher_checkpoint_prefers_explicit_path(tmp_path):
+    assert resolve_teacher_checkpoint("M", "/x/teacher.pth", str(tmp_path)) == "/x/teacher.pth"
+    assert resolve_teacher_checkpoint("M", None, str(tmp_path)) == str(tmp_path / "M_best.pth")
+    (tmp_path / "M_fold2_best.pth").touch()
+    assert resolve_teacher_checkpoint("M", None, str(tmp_path), fold_idx=2) == str(tmp_path / "M_fold2_best.pth")
+
+def test_teacher_overwrite_is_refused(tmp_path):
+    teacher = tmp_path / "M_best.pth"
+    teacher.touch()
+    with pytest.raises(ValueError, match="overwrite the Teacher"):
+        check_teacher_not_overwritten(str(teacher), [str(tmp_path / "." / "M_best.pth")])
+    check_teacher_not_overwritten(str(teacher), [str(tmp_path / "student" / "M_best.pth")])
+
+def test_load_teacher_loads_and_freezes(tmp_path):
+    source = DummyModel(3)
+    path = tmp_path / "teacher.pth"
+    torch.save(source.state_dict(), path)
+    teacher = load_teacher(DummyModel(3), str(path), torch.device("cpu"))
+    assert not teacher.training
+    assert not any(p.requires_grad for p in teacher.parameters())
+    assert torch.equal(teacher.conv.weight, source.conv.weight)
+
+def test_load_teacher_rejects_missing_or_mismatched_checkpoint(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        load_teacher(DummyModel(3), str(tmp_path / "none.pth"), torch.device("cpu"))
+    path = tmp_path / "other.pth"
+    torch.save(DummyModel(4).state_dict(), path)
+    with pytest.raises(RuntimeError):
+        load_teacher(DummyModel(3), str(path), torch.device("cpu"))

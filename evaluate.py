@@ -52,6 +52,7 @@ TEST_MASK_PATH = DATASET_PATH / 'test' / ('Mask' if (DATASET_PATH / 'test' / 'Ma
 IMAGE_SIZE = config['IMAGE_SIZE']
 BATCH_SIZE = config['BATCH_SIZE']
 NUM_WORKERS = config['NUM_WORKERS']
+CHECKPOINT_DIR = os.environ.get('CHECKPOINT_DIR', config.get('CHECKPOINT_DIR', 'checkpoints/'))
 
 # Device
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -189,7 +190,7 @@ finally:
 # Ensure missing checkpoints exit properly
 missing = []
 for model_name in list(models_dict.keys()):
-    path = f"checkpoints/{model_name}_best.pth"
+    path = os.path.join(CHECKPOINT_DIR, f"{model_name}_best.pth")
     if not os.path.exists(path):
         logger.error('No such file: %s', path)
         missing.append(path)
@@ -199,7 +200,7 @@ if len(missing) > 0:
 
 for model_name in list(models_dict.keys()):
     models_dict[model_name] = models_dict[model_name].to(device)
-    models_dict[model_name].load_state_dict(torch.load(f"checkpoints/{model_name}_best.pth"))
+    models_dict[model_name].load_state_dict(torch.load(os.path.join(CHECKPOINT_DIR, f"{model_name}_best.pth")))
     models_dict[model_name].eval()
 
 # Load training history
@@ -260,7 +261,7 @@ for model_name, model in models_dict.items():
 all_targets = np.concatenate(all_targets_list, axis=0)
 
 # Visualizations
-visualize_predictions(models_dict, test_dataset, test_images, test_masks, TEST_IMG_PATH, TEST_MASK_PATH, label_mapping, device, class_names=class_names, class_colors=class_colors)
+visualize_predictions(models_dict, test_dataset, test_images, test_masks, TEST_IMG_PATH, TEST_MASK_PATH, label_mapping, device, class_names=class_names, class_colors=class_colors, checkpoint_dir=CHECKPOINT_DIR)
 
 # --- Generate Plots ---
 os.makedirs("outputs", exist_ok=True)

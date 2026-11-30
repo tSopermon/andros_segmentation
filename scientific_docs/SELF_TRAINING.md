@@ -53,10 +53,13 @@ python train.py --config config/config.yaml
 ```
 
 **What happens under the hood?**
-1.  The system checks for a pre-existing checkpoint (e.g., `checkpoints/UNetPlusPlus_best.pth`) to initialize the **Teacher**.
-2.  The **Student** is initialized using your configured `ENCODER_WEIGHTS` (e.g., ImageNet).
+1.  The **Teacher** is loaded from `TEACHER_CHECKPOINT` (or, if unset, from `PRETRAINED_CHECKPOINT_DIR`) and frozen. A missing or incompatible file stops the run. The Student saves to `CHECKPOINT_DIR`, which must not resolve to the Teacher file.
+2.  The **Student** starts from the Teacher's weights when `TRANSFER_LEARNING: true`, otherwise from `ENCODER_WEIGHTS` (e.g., ImageNet).
 3.  The `DataLoader` automatically adjusts: if your `BATCH_SIZE` is 8, the system will load 4 labeled and 4 unlabeled pairs per step to maintain memory stability.
 4.  Pseudo-labels are generated on-the-fly on the GPU.
+
+### Refreshing the Teacher between rounds
+`scripts/run_self_training_rounds.py` repeats the run, using each round's best Student (by validation mIoU) as the next round's Teacher, so pseudo-labels are regenerated from the newer model.
 
 ### 3. Dataset Layout and Per-Epoch Loading Behavior (Clarification)
 

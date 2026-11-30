@@ -5,6 +5,7 @@ Visualization utilities for segmentation model predictions.
 This module provides functions to overlay color masks on images and visualize predictions from multiple models for qualitative comparison.
 """
 import logging
+import os
 import numpy as np
 import matplotlib.pyplot as plt
 import cv2
@@ -53,7 +54,7 @@ def get_class_colors(num_classes):
 
     return np.array(explicit_colors[:num_classes], dtype=np.uint8)
 
-def visualize_predictions(models_dict, test_dataset, test_images, test_masks, TEST_IMG_PATH, TEST_MASK_PATH, label_mapping, device, class_names=None, class_colors=None):
+def visualize_predictions(models_dict, test_dataset, test_images, test_masks, TEST_IMG_PATH, TEST_MASK_PATH, label_mapping, device, class_names=None, class_colors=None, checkpoint_dir='checkpoints/'):
     """
     Visualize and compare predictions from multiple models on random test images.
 
@@ -93,7 +94,7 @@ def visualize_predictions(models_dict, test_dataset, test_images, test_masks, TE
         axes[row_idx, 1].set_title(f'Ground Truth ({test_masks[img_idx]})')
         axes[row_idx, 1].axis('off')
         for model_idx, (model_name, model) in enumerate(models_dict.items()):
-            model.load_state_dict(torch.load(f"checkpoints/{model_name}_best.pth"))
+            model.load_state_dict(torch.load(os.path.join(checkpoint_dir, f"{model_name}_best.pth")))
             model.eval()
             input_tensor, _ = test_dataset[img_idx]
             input_batch = input_tensor.unsqueeze(0).to(device)
