@@ -5,11 +5,11 @@
 # -----------------------------------------------------------------------------
 # Dataset & Paths
 # -----------------------------------------------------------------------------
-DATASET_PATH: "/home/tsopermon/Documents/Thesis Research/Andros Dataset-20251220T140551Z-1-001/Andros Dataset/Andros_Dataset_Balanced"
+DATASET_PATH: ""
 # Set to 'true' if the dataset already contains a 'val/' folder. If 'true', K_FOLDS will be forced to 1.
 PRE_SPLIT_DATASET: true
-INCLUDE_LOWRES: false
 # When true, also include low-resolution images found in the dataset 'lowres' folder
+INCLUDE_LOWRES: false
 # Optional dictionary mapping original mask RGB colors to human-readable class names.
 # The system automatically compresses these RGB colors to match the grayscale masks.
 # Format: "[R, G, B]": "Class Name"
@@ -91,6 +91,12 @@ ENSEMBLE: false
 LOGGING_LEVEL: INFO
 # When true, generate masks for train/val/test (not just test)
 GENERATE_FOR_ALL_SETS: true
+# Optional: number of classes, when it cannot be inferred from CLASS_NAMES or the masks
+# NUM_CLASSES: 8
+# Optional Grad-CAM settings (gradcam.py). Defaults: all methods, automatic target layer.
+# GRADCAM_METHODS: ["GradCAM"]
+# GRADCAM_TARGET_LAYERS:
+#   UNetPlusPlus: "dotted.module.path"   # str or list of str, per model name
 
 # -----------------------------------------------------------------------------
 # Transfer Learning / Fine-Tuning
@@ -99,9 +105,9 @@ GENERATE_FOR_ALL_SETS: true
 TRANSFER_LEARNING: false
 # Directory where pretrained checkpoints are located. Checkpoints should be named <model_name>_best.pth
 PRETRAINED_CHECKPOINT_DIR: "checkpoints/"
+# Where this run saves its checkpoints
+CHECKPOINT_DIR: "checkpoints/"
 # Custom suffix for transfer learning (e.g., '_pretrained.pth' for MAE weights, defaults to '_best.pth')
-CHECKPOINT_DIR: "checkpoints/" # Where this run saves its checkpoints
-# TEACHER_CHECKPOINT: "path/to/teacher.pth" # Self-training: explicit Teacher file. Must differ from the save path.
 PRETRAINED_WEIGHT_SUFFIX: "_best.pth"
 # When true, freeze the encoder (downsampling path) weights during training.
 FREEZE_ENCODER: false
@@ -111,8 +117,16 @@ FREEZE_ENCODER: false
 # -----------------------------------------------------------------------------
 SELF_TRAINING: false
 UNLABELED_IMG_PATH: "/home/tsopermon/Desktop/Scraped Andros (KtimaNet)/Processed Dataset/ktimatologio_all_patches"
-PSEUDO_LABEL_THRESHOLD: 0.75
-# -1 ignores pixels with minimum probability (avoids adding noise). 0 to consider all pixels.
+# Explicit Teacher checkpoint. Also initializes the Student when TRANSFER_LEARNING is true.
+# Must differ from this run's own save path (CHECKPOINT_DIR).
+# TEACHER_CHECKPOINT: "path/to/teacher.pth"
+# Global confidence threshold: Teacher pixels below it get IGNORE_INDEX and are left out of the loss.
+PSEUDO_LABEL_THRESHOLD: 0.90
+# Class-balanced pseudo-labels (optional). Replaces the global threshold with one threshold per class,
+# so that each class keeps this share of its most confident Teacher-predicted pixels on the unlabeled set
+# (e.g. 0.05 = top 5% per class). Thresholds are computed once per run, before training. None = off.
+PSEUDO_LABEL_CLASS_PORTION: None
+# Label value for pixels excluded from the loss (rejected pseudo-labels). Must not be a valid class index.
 IGNORE_INDEX: -1
 
 # -----------------------------------------------------------------------------

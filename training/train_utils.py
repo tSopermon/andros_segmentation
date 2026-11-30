@@ -73,7 +73,11 @@ def _run_epoch(model, loader, criterion, device, optimizer=None, metrics=None, e
                     teacher_logits = teacher_model(u_images_clean)
                     probabilities = torch.nn.functional.softmax(teacher_logits, dim=1)
                     confidence, pseudo_labels = torch.max(probabilities, dim=1)
-                    pseudo_labels[confidence < teacher_threshold] = ignore_index
+                    if torch.is_tensor(teacher_threshold):  # one threshold per class
+                        threshold = teacher_threshold.to(confidence.device)[pseudo_labels]
+                    else:
+                        threshold = teacher_threshold
+                    pseudo_labels[confidence < threshold] = ignore_index
                 
                 images = torch.cat([l_images, u_images_aug], dim=0)
                 masks = torch.cat([l_masks, pseudo_labels], dim=0)
@@ -226,6 +230,34 @@ def load_teacher(model, checkpoint_path, device):
         param.requires_grad = False
     logger.info("Loaded teacher model from %s", checkpoint_path)
     return model
+
+def class_balanced_thresholds(teacher, image_dir, image_files, transform, num_classes, portion, device):
+    """Per-class pseudo-label thresholds as in class-balanced self-training (Zou et al., 2018).
+
+    For each class, the threshold is the Teacher confidence above which the top `portion`
+    of the pixels it assigns to that class fall, so every class keeps the same share of its
+    predicted pixels. The Teacher is run once over the unlabeled images with the weak
+    transform used during training. Returns (thresholds tensor, predicted class shares).
+    """
+    import cv2
+    from pathlib import Path
+    import numpy as np
+    confidences = [[] for _ in range(num_classes)]
+    teacher.eval()
+    with torch.no_grad():
+        for name in image_files:
+            image = cv2.cvtColor(cv2.imread(str(Path(image_dir) / name)), cv2.COLOR_BGR2RGB)
+            x = transform(image=image)['image'].unsqueeze(0).to(device)
+            confidence, label = torch.softmax(teacher(x), dim=1)[0].max(dim=0)
+            for k in range(num_classes):
+                confidences[k].append(confidence[label == k].float().cpu().numpy())
+    counts = np.array([sum(len(c) for c in conf) for conf in confidences], dtype=float)
+    thresholds = []
+    for k in range(num_classes):
+        values = np.concatenate(confidences[k]) if counts[k] else np.empty(0)
+        # a class the Teacher never predicts gets no pseudo-labels
+        thresholds.append(float(np.quantile(values, 1.0 - portion)) if values.size else float('inf'))
+    return torch.tensor(thresholds, dtype=torch.float32, device=device), counts / counts.sum()
 
 def freeze_encoder_if_requested(model, freeze: bool):
     if not freeze:

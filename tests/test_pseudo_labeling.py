@@ -5,7 +5,8 @@ import pytest
 from pathlib import Path
 import os
 from utils.dataset import DualStreamDataset
-from training.train_utils import train_epoch, resolve_teacher_checkpoint, check_teacher_not_overwritten, load_teacher
+from training.train_utils import (train_epoch, resolve_teacher_checkpoint, check_teacher_not_overwritten, load_teacher,
+                                  class_balanced_thresholds)
 from training.metrics import SegmentationMetrics
 
 def create_dummy_image(path, shape=(32, 32, 3)):
@@ -145,3 +146,39 @@ def test_load_teacher_rejects_missing_or_mismatched_checkpoint(tmp_path):
     torch.save(DummyModel(4).state_dict(), path)
     with pytest.raises(RuntimeError):
         load_teacher(DummyModel(3), str(path), torch.device("cpu"))
+
+def test_class_balanced_thresholds_keep_the_same_share_per_class(tmp_path):
+    """Each class keeps about `portion` of the pixels the Teacher assigns to it."""
+    import albumentations as A
+    from albumentations.pytorch import ToTensorV2
+    torch.manual_seed(0)
+    teacher = DummyModel(3).eval()
+    files = []
+    for i in range(4):
+        create_dummy_image(tmp_path / f"u{i}.png")
+        files.append(f"u{i}.png")
+    transform = A.Compose([A.Normalize(), ToTensorV2()])
+    thresholds, shares = class_balanced_thresholds(teacher, tmp_path, files, transform, 3, 0.25, torch.device("cpu"))
+    assert thresholds.shape == (3,) and abs(shares.sum() - 1) < 1e-6
+    kept, predicted = np.zeros(3), np.zeros(3)
+    with torch.no_grad():
+        for name in files:
+            image = cv2.cvtColor(cv2.imread(str(tmp_path / name)), cv2.COLOR_BGR2RGB)
+            conf, label = torch.softmax(teacher(transform(image=image)["image"][None]), 1)[0].max(0)
+            for k in range(3):
+                predicted[k] += (label == k).sum().item()
+                kept[k] += ((label == k) & (conf >= thresholds[k])).sum().item()
+    for k in range(3):
+        if predicted[k] >= 40:
+            assert abs(kept[k] / predicted[k] - 0.25) < 0.05
+
+def test_train_epoch_accepts_per_class_thresholds():
+    num_classes = 3
+    model, teacher_model = DummyModel(num_classes), DummyModel(num_classes).eval()
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
+    batch = (torch.randn(2, 3, 16, 16), torch.randint(0, num_classes, (2, 16, 16)),
+             torch.randn(2, 3, 16, 16), torch.randn(2, 3, 16, 16))
+    loss, _ = train_epoch(model, [batch], torch.nn.CrossEntropyLoss(ignore_index=-1), optimizer, torch.device("cpu"),
+                          SegmentationMetrics(num_classes), teacher_model=teacher_model,
+                          teacher_threshold=torch.tensor([0.0, 2.0, 0.5]), ignore_index=-1)
+    assert np.isfinite(loss)

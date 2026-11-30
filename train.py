@@ -23,7 +23,7 @@ from models.model_zoo import get_models
 from training.metrics import SegmentationMetrics
 from training.train_utils import (train_epoch, validate, apply_transfer_learning, freeze_encoder_if_requested,
                                   enable_gradient_checkpointing, resolve_teacher_checkpoint,
-                                  check_teacher_not_overwritten, load_teacher)
+                                  check_teacher_not_overwritten, load_teacher, class_balanced_thresholds)
 from training.losses import DiceLoss, DiceBCELoss, FocalLoss, DiceFocalLoss
 from training.class_weights import compute_class_weights
 from torch.utils.data import DataLoader
@@ -92,6 +92,9 @@ TEACHER_CHECKPOINT = os.environ.get('TEACHER_CHECKPOINT', config.get('TEACHER_CH
 SELF_TRAINING = str(os.environ.get('SELF_TRAINING', config.get('SELF_TRAINING', False))).lower() in ('1', 'true', 'yes')
 UNLABELED_IMG_PATH = Path(config.get('UNLABELED_IMG_PATH', '')) if config.get('UNLABELED_IMG_PATH', '') else None
 PSEUDO_LABEL_THRESHOLD = float(config.get('PSEUDO_LABEL_THRESHOLD', 0.90))
+# Optional class-balanced pseudo-labels: share of each class's predicted pixels to keep (None = global threshold)
+PSEUDO_LABEL_CLASS_PORTION = config.get('PSEUDO_LABEL_CLASS_PORTION', None)
+PSEUDO_LABEL_CLASS_PORTION = None if PSEUDO_LABEL_CLASS_PORTION in (None, 'None', '') else float(PSEUDO_LABEL_CLASS_PORTION)
 IGNORE_INDEX = int(config.get('IGNORE_INDEX', -1)) # this is set to -1 to ensure that the false positives are not taken into account.
 CLASS_WEIGHT_CLIP = config.get('CLASS_WEIGHT_CLIP', None)
 if str(CLASS_WEIGHT_CLIP).lower() in ('none', 'null', ''):
@@ -393,6 +396,15 @@ for model_name in MODEL_NAMES:
         train_loader, val_loader = make_loaders(train_images_split, train_masks_split, val_images, val_masks)
         
         teacher_model = build_teacher(model_name) if SELF_TRAINING else None
+        teacher_threshold = PSEUDO_LABEL_THRESHOLD
+        if teacher_model is not None and PSEUDO_LABEL_CLASS_PORTION:
+            unlabeled_files = sorted([f for f in os.listdir(UNLABELED_IMG_PATH) if f.lower().endswith(image_extensions)])
+            teacher_threshold, predicted_shares = class_balanced_thresholds(
+                teacher_model, UNLABELED_IMG_PATH, unlabeled_files, val_transform, NUM_CLASSES,
+                PSEUDO_LABEL_CLASS_PORTION, device)
+            logger.info("Class-balanced pseudo-labels: portion %.3f per class", PSEUDO_LABEL_CLASS_PORTION)
+            logger.info("  per-class thresholds: %s", [round(float(v), 4) for v in teacher_threshold.cpu()])
+            logger.info("  Teacher-predicted class shares: %s", [round(float(v), 4) for v in predicted_shares])
 
         for epoch in range(MAX_EPOCHS):
             # Check if user requested graceful stop
@@ -407,7 +419,7 @@ for model_name in MODEL_NAMES:
             train_loss, train_metrics_dict = train_epoch(
                 model, train_loader, criterion, optimizer, device, train_metrics,
                 epoch=epoch+1, max_epochs=MAX_EPOCHS, lr=current_lr, phase='Training',
-                teacher_model=teacher_model, teacher_threshold=PSEUDO_LABEL_THRESHOLD, ignore_index=IGNORE_INDEX)
+                teacher_model=teacher_model, teacher_threshold=teacher_threshold, ignore_index=IGNORE_INDEX)
             val_loss, val_metrics_dict = validate(
                 model, val_loader, criterion, device, val_metrics,
                 epoch=epoch+1, max_epochs=MAX_EPOCHS, lr=current_lr, phase='Validation')
